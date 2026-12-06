@@ -56,6 +56,8 @@ import {
  *    made with the caller's token, so RLS still applies).
  */
 
+import { runWitnessHook, type WitnessHookReport } from "./comms-ops-witness-hook.server";
+import type { WitnessBinding } from "./comms-ops-witness.server";
 import { trustTaiSupabaseKey, trustTaiSupabaseUrl } from "@/lib/trust-tai-backend.server";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
@@ -1868,6 +1870,8 @@ export interface ScheduledMailboxResult {
   ok: boolean;
   error?: string;
   result?: SyncResult;
+  /** Present only when a server-side caller injects a pilot witness binding. */
+  witness?: WitnessHookReport;
 }
 
 export interface ScheduledSyncReport {
@@ -1887,6 +1891,8 @@ export interface ScheduledSyncReport {
  */
 export async function syncAllConnectedMailboxes(input?: {
   backfillDays?: number;
+  /** Server-only, disabled by default; no deployed caller provides it. */
+  witness?: WitnessBinding;
 }): Promise<ScheduledSyncReport> {
   if (!gmailAvailable()) throw new Error("Gmail is not configured on the server.");
   const client = serviceClient();
@@ -1958,7 +1964,14 @@ export async function syncAllConnectedMailboxes(input?: {
         accessToken,
         backfillDays: days,
       });
-      results.push({ ...base, ok: !result.partial, result });
+      const witness = await runWitnessHook({
+        binding: input?.witness,
+        organizationId: row.organization_id,
+        integrationId: row.id,
+        accountEmail: row.account_email,
+        get: (path) => gmailGet(path, accessToken),
+      });
+      results.push({ ...base, ok: !result.partial, result, ...(witness ? { witness } : {}) });
     } catch (mailboxError) {
       const message = mailboxError instanceof Error ? mailboxError.message : "That read failed.";
       // Revoked is already recorded above; every other failure lands here.
