@@ -12,7 +12,7 @@ describe("scout provider selection", () => {
   it("prefers direct OpenAI when OPENAI_API_KEY is present", () => {
     const selected = selectScoutProvider({ OPENAI_API_KEY: "k", LOVABLE_API_KEY: "l" });
     expect(selected?.provider).toBe("openai");
-    expect(selected?.model).toBe("gpt-5-mini");
+    expect(selected?.model).toBe("gpt-6.1-terra");
     expect(selected?.endpoint).toBe("https://api.openai.com/v1/responses");
     expect(selected?.headers["Authorization"]).toBe("Bearer k");
     expect(selected?.headers["Lovable-API-Key"]).toBeUndefined();
@@ -44,8 +44,151 @@ describe("scout provider selection", () => {
   it("never exposes secrets in the config probe", () => {
     const status = scoutProviderStatus({ OPENAI_API_KEY: "super-secret" });
     expect(JSON.stringify(status)).not.toContain("super-secret");
-    expect(status).toMatchObject({ configured: true, provider: "openai", model: "gpt-5-mini" });
+    expect(status).toMatchObject({ configured: true, provider: "openai", model: "gpt-6.1-terra" });
     expect(status.capabilities.webSearch).toBe(true);
+  });
+});
+
+describe("direct OpenAI retirement of gpt-5-mini", () => {
+  const RETIRED = [
+    "gpt-5-mini",
+    "openai/gpt-5-mini",
+    "gpt-5-mini-2025-08-07",
+    "openai/gpt-5-mini-2025-08-07",
+    "  gpt-5-mini  ",
+  ];
+
+  it("replaces a retired direct override under either variable", () => {
+    for (const value of RETIRED) {
+      expect(modelForProvider("openai", { SCOUT_DISCOVERY_MODEL: value })).toBe("gpt-6.1-terra");
+      expect(modelForProvider("openai", { SCOUT_OPENAI_MODEL: value })).toBe("gpt-6.1-terra");
+      const selected = selectScoutProvider({ OPENAI_API_KEY: "k", SCOUT_OPENAI_MODEL: value });
+      expect(selected?.provider).toBe("openai");
+      expect(selected?.model).toBe("gpt-6.1-terra");
+    }
+  });
+
+  it("keeps every accepted non-retired direct override exactly as configured", () => {
+    for (const value of ["gpt-5", "gpt-5.2", "gpt-5-mini-2026-01-01", "gpt-5-nano", "o4-mini"]) {
+      expect(modelForProvider("openai", { SCOUT_OPENAI_MODEL: value })).toBe(value);
+      expect(modelForProvider("openai", { SCOUT_DISCOVERY_MODEL: `openai/${value}` })).toBe(value);
+    }
+  });
+
+  it("leaves the gateway default and gateway overrides untouched", () => {
+    expect(modelForProvider("lovable", {})).toBe("openai/gpt-5-mini");
+    for (const value of RETIRED.slice(0, 4)) {
+      const bare = value.replace(/^openai\//, "");
+      expect(modelForProvider("lovable", { SCOUT_DISCOVERY_MODEL: value })).toBe(`openai/${bare}`);
+    }
+    const gateway = selectScoutProvider({ LOVABLE_API_KEY: "l", SCOUT_OPENAI_MODEL: "gpt-5-mini" });
+    expect(gateway?.provider).toBe("lovable");
+    expect(gateway?.model).toBe("openai/gpt-5-mini");
+  });
+});
+
+describe("what each provider is actually sent (mocked transport, no inference)", () => {
+  const KEYS = ["OPENAI_API_KEY", "LOVABLE_API_KEY", "SCOUT_DISCOVERY_MODEL", "SCOUT_OPENAI_MODEL"];
+  const OK = 'data: {"type":"response.output_text.delta","delta":"{}"}\n\n';
+
+  async function capture(
+    env: Record<string, string>,
+    options: { webSearch: boolean; responseFormat?: Record<string, unknown> },
+    statuses: number[] = [200],
+  ) {
+    const saved = KEYS.map((key) => [key, process.env[key]] as const);
+    for (const key of KEYS) delete process.env[key];
+    Object.assign(process.env, env);
+    const original = globalThis.fetch;
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      calls.push({
+        url: String(url),
+        body: JSON.parse(String(init.body)) as Record<string, unknown>,
+      });
+      const status = statuses[calls.length - 1] ?? 200;
+      return status === 200
+        ? new Response(OK, { status: 200 })
+        : new Response("invalid_api_key", { status });
+    }) as unknown as typeof fetch;
+    try {
+      const { callRoadmapProvider } = await import("./roadmap-research.server");
+      const answer = await callRoadmapProvider("instructions", "input json", options);
+      return { calls, answer };
+    } finally {
+      globalThis.fetch = original;
+      for (const key of KEYS) delete process.env[key];
+      for (const [key, value] of saved) if (value !== undefined) process.env[key] = value;
+    }
+  }
+
+  const strict = {
+    type: "json_schema",
+    name: "candidates",
+    strict: true,
+    schema: CANDIDATE_SCHEMA,
+  };
+
+  it("sends the replacement model directly, with web search and the strict schema intact", async () => {
+    const { calls, answer } = await capture(
+      { OPENAI_API_KEY: "k", LOVABLE_API_KEY: "l" },
+      { webSearch: true, responseFormat: strict },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("https://api.openai.com/v1/responses");
+    expect(calls[0]!.body["model"]).toBe("gpt-6.1-terra");
+    expect(calls[0]!.body["tools"]).toEqual([{ type: "web_search" }]);
+    expect(calls[0]!.body["text"]).toEqual({ format: strict });
+    expect(calls[0]!.body["stream"]).toBe(true);
+    expect(calls[0]!.body["store"]).toBe(false);
+    expect(calls[0]!.body["reasoning"]).toEqual({ effort: "medium", summary: "auto" });
+    expect(answer).toMatchObject({ provider: "openai", model: "gpt-6.1-terra" });
+  });
+
+  it("sends the replacement model when a retired override is still configured", async () => {
+    const { calls } = await capture(
+      { OPENAI_API_KEY: "k", SCOUT_DISCOVERY_MODEL: "openai/gpt-5-mini-2025-08-07" },
+      { webSearch: false },
+    );
+    expect(calls[0]!.body["model"]).toBe("gpt-6.1-terra");
+    expect(calls[0]!.body["tools"]).toBeUndefined();
+    expect(calls[0]!.body["text"]).toEqual({ format: { type: "json_object" } });
+  });
+
+  it("sends an accepted custom override unchanged", async () => {
+    const { calls, answer } = await capture(
+      { OPENAI_API_KEY: "k", SCOUT_OPENAI_MODEL: "gpt-5" },
+      { webSearch: true },
+    );
+    expect(calls[0]!.body["model"]).toBe("gpt-5");
+    expect(calls[0]!.body["text"]).toBeUndefined();
+    expect(answer.model).toBe("gpt-5");
+  });
+
+  it("keeps the gateway request on its existing model", async () => {
+    const { calls, answer } = await capture(
+      { LOVABLE_API_KEY: "l" },
+      { webSearch: true, responseFormat: strict },
+    );
+    expect(calls[0]!.url).toBe("https://ai.gateway.lovable.dev/v1/responses");
+    expect(calls[0]!.body["model"]).toBe("openai/gpt-5-mini");
+    expect(calls[0]!.body["tools"]).toEqual([{ type: "web_search" }]);
+    expect(calls[0]!.body["text"]).toEqual({ format: strict });
+    expect(answer).toMatchObject({ provider: "lovable", model: "openai/gpt-5-mini" });
+  });
+
+  it("still falls back from a refused direct key to the unchanged gateway model", async () => {
+    const { calls, answer } = await capture(
+      { OPENAI_API_KEY: "k", LOVABLE_API_KEY: "l" },
+      { webSearch: false },
+      [401, 200],
+    );
+    expect(calls.map((call) => call.url)).toEqual([
+      "https://api.openai.com/v1/responses",
+      "https://ai.gateway.lovable.dev/v1/responses",
+    ]);
+    expect(calls.map((call) => call.body["model"])).toEqual(["gpt-6.1-terra", "openai/gpt-5-mini"]);
+    expect(answer).toMatchObject({ provider: "lovable", model: "openai/gpt-5-mini" });
   });
 });
 

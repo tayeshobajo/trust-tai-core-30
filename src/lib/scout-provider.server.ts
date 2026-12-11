@@ -4,7 +4,7 @@
  * Trust Tai owns which intelligence provider answered. Selection is explicit
  * and recorded truthfully on every run and evaluation:
  *
- *   1. `OPENAI_API_KEY` present  → direct OpenAI Responses API (`gpt-5-mini`).
+ *   1. `OPENAI_API_KEY` present  → direct OpenAI Responses API (`gpt-6.1-terra`).
  *   2. otherwise `LOVABLE_API_KEY` → Lovable AI Gateway (`openai/gpt-5-mini`).
  *   3. neither                    → not configured; Scout fails closed and
  *                                   never substitutes preview/demo prospects.
@@ -14,7 +14,7 @@
 
 export type ScoutProviderName = "openai" | "lovable";
 
-export const OPENAI_DEFAULT_MODEL = "gpt-5-mini";
+export const OPENAI_DEFAULT_MODEL = "gpt-6.1-terra";
 export const GATEWAY_DEFAULT_MODEL = "openai/gpt-5-mini";
 
 export interface ScoutProvider {
@@ -27,6 +27,17 @@ export interface ScoutProvider {
 
 type Env = Record<string, string | undefined>;
 
+/**
+ * Direct OpenAI ids that no longer answer. A leftover override naming one of
+ * them is replaced by the direct default, so it cannot undo the migration.
+ * Exact ids only: every other override is sent as configured, and the gateway
+ * route never consults this list.
+ */
+const RETIRED_DIRECT_OPENAI_MODELS: ReadonlySet<string> = new Set([
+  "gpt-5-mini",
+  "gpt-5-mini-2025-08-07",
+]);
+
 function configuredModel(env: Env): string | undefined {
   const value = env["SCOUT_DISCOVERY_MODEL"] || env["SCOUT_OPENAI_MODEL"];
   return value && value.trim().length > 0 ? value.trim() : undefined;
@@ -37,7 +48,8 @@ export function modelForProvider(provider: ScoutProviderName, env: Env = process
   const configured = configuredModel(env);
   if (provider === "openai") {
     if (!configured) return OPENAI_DEFAULT_MODEL;
-    return configured.startsWith("openai/") ? configured.slice("openai/".length) : configured;
+    const bare = configured.startsWith("openai/") ? configured.slice("openai/".length) : configured;
+    return RETIRED_DIRECT_OPENAI_MODELS.has(bare) ? OPENAI_DEFAULT_MODEL : bare;
   }
   if (!configured) return GATEWAY_DEFAULT_MODEL;
   return configured.includes("/") ? configured : `openai/${configured}`;
